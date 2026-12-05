@@ -42,6 +42,9 @@ if TYPE_CHECKING:
     from dissect.fve.bde.information import VmkInfoDatum
 
 Run = tuple[int, int, int]
+# Mapping of a logical (virtualized) volume interval to its location on the physical disk.
+# Each tuple contains the logical offset, on-disk offset and length of an interval, all in bytes.
+VirtualizedRegion = tuple[int, int, int]
 
 log = logging.getLogger(__name__)
 log.setLevel(os.getenv("DISSECT_LOG_BDE", "CRITICAL"))
@@ -322,6 +325,35 @@ class BDE:
             )
 
         return sorted(set(regions), key=itemgetter(0))
+
+    def virtualized_regions(self) -> list[VirtualizedRegion]:
+        """Return the mapping between the virtualized boot region and its location on disk.
+
+        Bitlocker virtualizes the first part of the volume: the logical (virtual) boot region is not
+        stored at its logical offset. The returned intervals map a logical volume offset to the on-disk
+        offset where the actual evidence is located, together with the interval length. All values are
+        expressed in bytes and the intervals cover the virtualized region without overlap.
+
+        On Bitlocker version 2 and newer, the boot sectors are relocated as a single block at
+        ``VirtualizedBlockOffset``. On the legacy version 1 (Vista), the boot region is kept in place
+        and only the first sector is patched when read, so the intervals are identity mapped.
+
+        Only interval metadata is returned, never the (decrypted) contents of the regions themselves.
+        """
+        regions = []
+
+        if self.version == 1:
+            # The Vista boot region isn't relocated, the first 0x2000 logical bytes map to themselves.
+            # The very first sector is additionally patched while reading, but that doesn't move the
+            # underlying evidence on disk.
+            regions.append((0, 0, 0x2000))
+        elif self.version >= 2 and self.information.virtualized_sectors:
+            logical_offset = 0
+            physical_offset = self.information.virtualized_block_offset
+            length = self.information.virtualized_sectors * self.sector_size
+            regions.append((logical_offset, physical_offset, length))
+
+        return regions
 
 
 class BootSector:
