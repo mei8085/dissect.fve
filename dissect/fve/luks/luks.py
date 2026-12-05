@@ -13,11 +13,13 @@ from dissect.fve.luks.c_luks import (
     SECONDARY_HEADER_OFFSETS,
     c_luks,
 )
+from dissect.fve.luks.manifest import build_reference_manifest
 from dissect.fve.luks.metadata import Metadata
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from dissect.fve.luks.manifest import ReferenceManifest
     from dissect.fve.luks.metadata import Digest, Keyslot, Segment
 
 
@@ -98,6 +100,14 @@ class LUKS:
     @property
     def keyslots(self) -> dict[int, Keyslot]:
         return self.metadata.keyslots
+
+    def reference_manifest(self) -> ReferenceManifest:
+        """Return a non-sensitive manifest of the relations between keyslots, digests, segments and tokens.
+
+        The manifest contains only object identifiers, type names and reference relations,
+        so it is safe to include in forensic reports. It contains no key material.
+        """
+        return build_reference_manifest(self.metadata)
 
     def unlock(self, key: bytes, keyslot: int) -> None:
         """Unlock the volume with the volume encryption key."""
