@@ -69,6 +69,7 @@ dev = [
 
 [project.scripts]
 fve-dd = "dissect.fve.tools.dd:main"
+fve-info = "dissect.fve.tools.info:main"
 
 [tool.ruff]
 line-length = 120

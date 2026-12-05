@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import struct
 from binascii import crc32
 from functools import cached_property
 from io import BytesIO
@@ -21,6 +22,7 @@ from dissect.fve.bde.c_bde import (
     c_bde,
 )
 from dissect.fve.bde.c_tpm import c_tpm
+from dissect.fve.bde.summary import DATUM_HEADER_SIZE, DatumSummary, DatumSummarySequence, enum_name
 from dissect.fve.exception import InvalidHeaderError
 
 if TYPE_CHECKING:
@@ -116,6 +118,14 @@ class Information:
     def information_offset(self) -> list[int]:
         return self.header.InformationOffset
 
+    def summary_sequence(self) -> DatumSummarySequence:
+        """Return the safe datum summary sequence of this Information's Dataset."""
+        return self.dataset.summary_sequence()
+
+    def summary(self) -> DatumSummarySequence:
+        """Alias for :meth:`summary_sequence`."""
+        return self.dataset.summary()
+
 
 class Validation:
     """Bitlocker Information Validation.
@@ -150,7 +160,11 @@ class Dataset:
     """
 
     def __init__(self, fh: BinaryIO):
+        # Position of the Dataset buffer on the source stream. For a BDE volume this is
+        # the absolute volume offset of the Dataset (immediately after FVE_INFORMATION).
         offset = fh.tell()
+        self.offset = offset
+
         self.header = c_bde.FVE_DATASET(fh)
         self.identifier = UUID(bytes_le=self.header.Identification)
         self.creation_time = ts.wintimestamp(self.header.CreationTime)
@@ -175,6 +189,29 @@ class Dataset:
             remaining -= datum.size
 
         return result
+
+    @cached_property
+    def summaries(self) -> DatumSummarySequence:
+        """Return the ordered :class:`DatumSummarySequence` for this Dataset.
+
+        The sequence is a depth-first walk of every datum frame, including datums with
+        unknown roles/types and repeated records of the same type. Each summary records
+        the raw role/type values, the declared length and the on-disk position, but no
+        datum payload or key material.
+        """
+        return DatumSummarySequence(_iter_datum_summaries(self))
+
+    def summary_sequence(self) -> DatumSummarySequence:
+        """Return the ordered :class:`DatumSummarySequence` for this Dataset."""
+        return self.summaries
+
+    def summary(self) -> DatumSummarySequence:
+        """Alias for :meth:`summary_sequence`."""
+        return self.summaries
+
+    def iter_summaries(self) -> Iterator[DatumSummary]:
+        """Yield :class:`DatumSummary` records in depth-first sequence order."""
+        yield from _iter_datum_summaries(self)
 
     @property
     def fvek_type(self) -> FVE_KEY_TYPE:
@@ -283,6 +320,9 @@ class Datum:
     MINIMAL_SIZE = len(c_bde.FVE_DATUM)
 
     def __init__(self, fh: BinaryIO):
+        # Position of this datum header in the source stream the datum was read from.
+        self.offset = fh.tell()
+
         self.header = c_bde.FVE_DATUM(fh)
         self._data = fh.read(self.data_size)
 
@@ -291,7 +331,35 @@ class Datum:
         self.data_segment = buf.read() if not self.__complex__ else None
 
     def __repr__(self) -> str:
-        return f"<{self.__class__.__name__} role={self.role.name} type={self.type.name}>"
+        role = self.role.name or f"UNKNOWN_0x{self.header.Role:04x}"
+        type_ = self.type.name or f"UNKNOWN_0x{self.header.Type:04x}"
+        return f"<{self.__class__.__name__} role={role} type={type_}>"
+
+    def summary(self) -> DatumSummary:
+        """Return a non-sensitive :class:`DatumSummary` for this datum.
+
+        This summarizes the datum as parsed from its own source stream (so ``offset``
+        is relative to that stream). For the full ordered, nested and disk-position
+        aware sequence use :meth:`Dataset.summary_sequence`.
+        """
+        record_bytes = self.header.dumps() + self._data
+        return DatumSummary(
+            sequence=0,
+            depth=0,
+            path=(),
+            offset=self.offset,
+            dataset_offset=self.offset,
+            size=self.size,
+            role=self.header.Role,
+            type=self.header.Type,
+            flags=self.header.Flags,
+            role_name=enum_name(FVE_DATUM_ROLE, self.header.Role),
+            type_name=enum_name(FVE_DATUM_TYPE, self.header.Type),
+            datum_class=type(self).__name__,
+            complex=self.__complex__,
+            child_count=len(self.properties) if self.__complex__ else 0,
+            record_sha256=hashlib.sha256(record_bytes).hexdigest(),
+        )
 
     @property
     def role(self) -> FVE_DATUM_ROLE:
@@ -900,3 +968,135 @@ DATUM_TYPE_MAP = {
     FVE_DATUM_TYPE.SIMPLE_LARGE: SimpleLargeDatum,
     FVE_DATUM_TYPE.BACKUP_INFO: BackupInfoDatum,
 }
+
+
+def _safe_parse_error(exc: BaseException) -> str:
+    """Return a short, payload-free description of a parse failure."""
+    message = f"{type(exc).__name__}: {exc}"
+    # Exception messages from the struct layer never contain datum payloads, but keep
+    # the field bounded and strip control characters as a defensive measure.
+    return "".join(ch for ch in message if ch.isprintable())[:200] or type(exc).__name__
+
+
+def _count_direct_children(buf: bytes, start: int, end: int) -> int:
+    """Count valid Size-framed datum records in a nested region."""
+    count = 0
+    pos = start
+    while pos + DATUM_HEADER_SIZE <= end:
+        size = struct.unpack_from("<H", buf, pos)[0]
+        if size < Datum.MINIMAL_SIZE or pos + size > end:
+            break
+        count += 1
+        pos += size
+    return count
+
+
+def _iter_datum_summaries(dataset: Dataset) -> Iterator[DatumSummary]:
+    """Build the depth-first :class:`DatumSummary` sequence for a Dataset.
+
+    The walk is driven purely by the on-disk ``Size`` framing, so an unknown role or
+    type (or even a failure of the richer datum parser) can never abort the sequence:
+    the offending record is still summarized with its raw type, length and position,
+    and traversal continues with the following record.
+
+    Nesting follows the same rules as :attr:`Datum.properties`: a complex datum's
+    nested records begin after its fixed type-specific struct. Records with an unknown
+    type fall back to the base :class:`Datum` parser, which has no fixed struct and is
+    treated as a leaf — its bytes are preserved via the summary's location/hash rather
+    than being speculatively reinterpreted.
+    """
+    buf = dataset._buf
+    base_offset = dataset.offset
+    top_start = dataset.header.StartOffset
+    top_end = dataset.header.EndOffset
+
+    sequence = 0
+
+    def walk_region(start: int, end: int, depth: int, parent_path: tuple[int, ...]) -> Iterator[DatumSummary]:
+        nonlocal sequence
+
+        pos = start
+        index = 0
+
+        while pos + DATUM_HEADER_SIZE <= end:
+            size, role_value, type_value, flags = struct.unpack_from("<HHHH", buf, pos)
+            path = (*parent_path, index)
+            offset = base_offset + pos
+            record_end = pos + size
+
+            # A frame with an impossible size or one that crosses its region boundary
+            # cannot be used to locate subsequent records in this region. Emit the
+            # evidence we do have and stop walking this region; sibling regions (e.g.
+            # the Dataset top level after a malformed nested block) are unaffected.
+            if size < Datum.MINIMAL_SIZE or record_end > end or record_end > len(buf):
+                yield DatumSummary(
+                    sequence=sequence,
+                    depth=depth,
+                    path=path,
+                    offset=offset,
+                    dataset_offset=pos,
+                    size=size,
+                    role=role_value,
+                    type=type_value,
+                    flags=flags,
+                    role_name=enum_name(FVE_DATUM_ROLE, role_value),
+                    type_name=enum_name(FVE_DATUM_TYPE, type_value),
+                    datum_class=Datum.__name__,
+                    truncated=True,
+                    parse_error="Datum frame size is invalid or exceeds its enclosing region",
+                    record_sha256=hashlib.sha256(buf[pos : min(record_end, len(buf))]).hexdigest(),
+                )
+                sequence += 1
+                return
+
+            type_enum = FVE_DATUM_TYPE(type_value)
+            datum_cls = DATUM_TYPE_MAP.get(type_enum, Datum)
+            role_name = enum_name(FVE_DATUM_ROLE, role_value)
+            type_name = enum_name(FVE_DATUM_TYPE, type_value)
+
+            child_start: int | None = None
+            child_end = record_end
+            child_count = 0
+            parse_error = None
+
+            # Attempt the rich parser solely to surface parser failures. Framing and
+            # summary metadata above do not depend on it.
+            try:
+                datum_cls.from_bytes(buf[pos:record_end])
+            except Exception as exc:  # Evidence collection must never abort the sequence.
+                parse_error = _safe_parse_error(exc)
+
+            if datum_cls.__complex__ and datum_cls.__struct__ is not None:
+                child_start = pos + Datum.MINIMAL_SIZE + len(datum_cls.__struct__)
+                if child_start < record_end:
+                    child_count = _count_direct_children(buf, child_start, record_end)
+                else:
+                    child_start = None
+
+            yield DatumSummary(
+                sequence=sequence,
+                depth=depth,
+                path=path,
+                offset=offset,
+                dataset_offset=pos,
+                size=size,
+                role=role_value,
+                type=type_value,
+                flags=flags,
+                role_name=role_name,
+                type_name=type_name,
+                datum_class=datum_cls.__name__,
+                complex=bool(datum_cls.__complex__),
+                child_count=child_count,
+                record_sha256=hashlib.sha256(buf[pos:record_end]).hexdigest(),
+                parse_error=parse_error,
+            )
+            sequence += 1
+
+            if child_start is not None:
+                yield from walk_region(child_start, child_end, depth + 1, path)
+
+            pos = record_end
+            index += 1
+
+    yield from walk_region(top_start, top_end, 0, ())

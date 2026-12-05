@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 
     from dissect.fve.bde.c_bde import FVE_KEY_PROTECTOR
     from dissect.fve.bde.information import VmkInfoDatum
+    from dissect.fve.bde.summary import DatumSummarySequence
 
 Run = tuple[int, int, int]
 
@@ -134,6 +135,19 @@ class BDE:
     def description(self) -> str | None:
         """Return the volume description, if present."""
         return self.information.dataset.find_description()
+
+    def summary_sequence(self) -> DatumSummarySequence:
+        """Return the safe datum summary sequence of the active Information block.
+
+        The sequence covers every datum in the selected (valid) Information's Dataset,
+        including unknown roles/types, nested records and repeated records. It contains
+        only structural metadata and never key material.
+        """
+        return self.information.summary_sequence()
+
+    def summary(self) -> DatumSummarySequence:
+        """Alias for :meth:`summary_sequence`."""
+        return self.information.summary()
 
     def has_clear_key(self) -> bool:
         """Return whether this volume has a clear/obfuscated encryption key. Used in paused volumes."""

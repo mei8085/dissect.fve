@@ -232,9 +232,9 @@ typedef struct _FVE_DATUM_STRETCH_KEY {
 } FVE_DATUM_STRETCH_KEY;
 
 typedef struct _FVE_DATUM_USE_KEY {
-    _FVE_DATUM  h;
     USHORT      KeyType;
     USHORT      KeyFlags;
+    // Nested datums (usually an AES_CCM_ENCRYPTED_KEY) follow this fixed prefix.
 } FVE_DATUM_USE_KEY;
 
 typedef struct _FVE_NONCE {

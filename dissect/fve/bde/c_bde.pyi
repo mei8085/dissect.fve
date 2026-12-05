@@ -324,13 +324,11 @@ class _c_bde(__cs__.cstruct):
 
     FVE_DATUM_STRETCH_KEY: TypeAlias = _FVE_DATUM_STRETCH_KEY
     class _FVE_DATUM_USE_KEY(__cs__.Structure):
-        h: _c_bde._FVE_DATUM
         KeyType: _c_bde.uint16
         KeyFlags: _c_bde.uint16
         @overload
         def __init__(
             self,
-            h: _c_bde._FVE_DATUM | None = ...,
             KeyType: _c_bde.uint16 | None = ...,
             KeyFlags: _c_bde.uint16 | None = ...,
         ): ...
